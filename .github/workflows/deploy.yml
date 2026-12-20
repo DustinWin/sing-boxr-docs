@@ -1,0 +1,162 @@
+name: Build Docs
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 0 * * *"
+      timezone: "Asia/Shanghai"
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "*.md"
+
+permissions:
+  contents: write
+  actions: write
+  pages: write
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+
+jobs:
+  assess:
+    runs-on: ubuntu-latest
+    outputs:
+      latest_version: ${{ steps.version.outputs.latest_version }}
+      current_version: ${{ steps.version.outputs.current_version }}
+      update_docs: ${{ steps.compare.outputs.update_docs }}
+    steps:
+      - name: Get `sing-box` version
+        id: version
+        run: |
+          echo "latest_version=$(curl -fsSL https://api.github.com/repos/reF1nd/sing-box/tags | jq -r '.[].name' | grep -Po '^v\K.*(alpha|beta|rc).*-reF1nd.*' | head -n 1)" >> "${GITHUB_OUTPUT}"
+          echo "current_version=$(curl -fsSL https://github.com/DustinWin/proxy-tools/releases/tag/sing-box | grep -oP '(?<=v)\d+\.\d+\.\d+.*?(alpha|beta|rc).*?-reF1nd[^，]*' | head -n 1)" >> "${GITHUB_OUTPUT}"
+
+      - name: Compare versions
+        id: compare
+        run: |
+          if [ "${{ steps.version.outputs.latest_version }}" != "${{ steps.version.outputs.current_version }}" ]; then
+            echo "当前 sing-box reF1nd 版 docs 有更新 v${{ steps.version.outputs.latest_version }}"
+            update_docs=true
+          else
+            echo "当前 sing-box reF1nd 版 docs 已是最新版 v${{ steps.version.outputs.current_version }}"
+            update_docs=false
+          fi
+          echo "update_docs=${update_docs}" >> "${GITHUB_OUTPUT}"
+
+  build:
+    runs-on: ubuntu-latest
+    if: ${{ needs.assess.outputs.update_docs == 'true' }}
+    needs: assess
+    steps:
+      - name: Checkout `reF1nd-main`
+        uses: actions/checkout@v7
+        with:
+          repository: reF1nd/sing-box-docs
+          ref: reF1nd-main
+          path: sing-box-docs
+          submodules: true
+
+      - name: Get `bun` version
+        id: bun
+        run: |
+          bun_version=$(curl -fsSL https://api.github.com/repos/oven-sh/bun/releases/latest | jq -r '.tag_name' | awk -F 'v' '{print $2}')
+          echo "bun_version=${bun_version}" >> "${GITHUB_OUTPUT}"
+
+      - name: Setup `bun`
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ steps.bun.outputs.bun_version }}
+
+      - name: Configure custom domain
+        working-directory: sing-box-docs
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+
+          changes = {
+              "lib/shared.ts": [
+                  (
+                      'export const siteOrigin = "https://ref1nd.github.io";',
+                      'export const siteOrigin = "https://sing-boxr.dustinwin.cc.cd";',
+                  ),
+                  (
+                      'export const basePath = "/sing-box-docs";',
+                      'export const basePath = "";',
+                  ),
+              ],
+              "scripts/check-site.ts": [
+                  (
+                      "if (value.includes(doubleBasePath))",
+                      "if (basePath && value.includes(doubleBasePath))",
+                  ),
+                  (
+                      "if (value.startsWith(doubleBasePath))",
+                      "if (basePath && value.startsWith(doubleBasePath))",
+                  ),
+                  (
+                      "if (existsSync(nestedBaseDir))",
+                      "if (basePath && existsSync(nestedBaseDir))",
+                  ),
+                  (
+                      "if (text.includes(doubleBasePath))",
+                      "if (basePath && text.includes(doubleBasePath))",
+                  ),
+              ],
+          }
+
+          for filename, replacements in changes.items():
+              path = Path(filename)
+              text = path.read_text(encoding="utf-8")
+              for old, new in replacements:
+                  if text.count(old) != 1:
+                      raise RuntimeError(f"{filename}: expected exactly one occurrence of {old!r}")
+                  text = text.replace(old, new, 1)
+              path.write_text(text, encoding="utf-8")
+          PY
+
+      - name: Check `sing-box` schema
+        working-directory: sing-box-docs
+        run: |
+          test -s ./sing-box/docs/schema.json
+          git submodule status
+          git -C sing-box rev-parse HEAD
+
+      - name: Install and build docs
+        working-directory: sing-box-docs
+        run: |
+          bun install --frozen-lockfile
+          bun run types:check
+          bun run build
+          bun run check:site
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: sing-box-docs/out
+
+  deploy:
+    runs-on: ubuntu-latest
+    if: ${{ needs.assess.outputs.update_docs == 'true' }}
+    needs:
+      - assess
+      - build
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        uses: actions/deploy-pages@v5
+        id: deployment
+
+      - name: Delete old workflow runs
+        uses: Mattraks/delete-workflow-runs@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          repository: ${{ github.repository }}
+          retain_days: 3
+          keep_minimum_runs: 1
